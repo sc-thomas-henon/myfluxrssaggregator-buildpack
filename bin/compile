@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BUILD_DIR="${1:?usage: bin/compile <build-dir> <cache-dir> <env-dir>}"
+CACHE_DIR="${2:?usage: bin/compile <build-dir> <cache-dir> <env-dir>}"
+ENV_DIR="${3:?usage: bin/compile <build-dir> <cache-dir> <env-dir>}"
+
+if [[ -d "${ENV_DIR}" ]]; then
+  for env_file in "${ENV_DIR}"/*; do
+    [[ -f "${env_file}" ]] || continue
+    env_name="$(basename "${env_file}")"
+    case "${env_name}" in
+      PATH|GIT_DIR|CPATH|CPPATH|LD_PRELOAD|LIBRARY_PATH|LD_LIBRARY_PATH) continue ;;
+    esac
+    export "${env_name}=$(<"${env_file}")"
+  done
+fi
+
+mkdir -p "${CACHE_DIR}/go-build" "${CACHE_DIR}/go-mod" "${BUILD_DIR}/bin"
+export GOCACHE="${CACHE_DIR}/go-build"
+export GOMODCACHE="${CACHE_DIR}/go-mod"
+export CGO_ENABLED="${CGO_ENABLED:-0}"
+
+cd "${BUILD_DIR}"
+go_version="${GOVERSION:-$(awk '$1 == "go" { print $2; exit }' go.mod)}"
+go_version="${go_version#go}"
+if [[ -z "${go_version}" ]]; then
+  go_version="1.26.0"
+fi
+
+case "$(uname -m)" in
+  x86_64) go_arch=amd64 ;;
+  aarch64|arm64) go_arch=arm64 ;;
+  *) echo "Unsupported build architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+command -v curl >/dev/null || { echo "curl is required to download Go" >&2; exit 1; }
+command -v jq >/dev/null || { echo "jq is required to resolve Go releases" >&2; exit 1; }
+release_json="$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all')"
+release="$(jq -r --arg version "go${go_version}" --arg arch "linux-${go_arch}" '[.[] | select(.version == $version or (.version | startswith($version + "."))) | .files[] | select(.os == "linux" and .arch == ($arch | split("-")[1]) and .kind == "archive")] | first // empty | [.filename, .sha256] | @tsv' <<<"${release_json}")"
+if [[ -z "${release}" ]]; then
+  echo "No official Go archive found for version ${go_version} on ${go_arch}" >&2
+  exit 1
+fi
+IFS=$'\t' read -r go_archive expected_sha <<<"${release}"
+go_cache="${CACHE_DIR}/${go_archive}"
+go_release="${go_archive%.linux-"${go_arch}".tar.gz}"
+go_root="${CACHE_DIR}/${go_release}"
+if [[ ! -x "${go_root}/bin/go" ]]; then
+  command -v sha256sum >/dev/null || { echo "sha256sum is required to verify Go" >&2; exit 1; }
+  echo "-----> Downloading ${go_release}"
+  curl -fsSL "https://go.dev/dl/${go_archive}" -o "${go_cache}"
+  printf '%s  %s\n' "${expected_sha}" "${go_cache}" | sha256sum -c -
+  rm -rf "${go_root}"
+  mkdir -p "${go_root}"
+  tar -xzf "${go_cache}" -C "${go_root}" --strip-components=1
+fi
+export PATH="${go_root}/bin:${PATH}"
+echo "-----> Using $(go version)"
+
+echo "-----> Downloading Go modules"
+go mod download
+
+echo "-----> Building MyFlux RSS Aggregator"
+go build -trimpath -ldflags="-s -w" -o "${BUILD_DIR}/bin/myfluxrssaggregator" ./cmd/myfluxrssaggregator
+chmod 0755 "${BUILD_DIR}/bin/myfluxrssaggregator"
+
+mkdir -p "${BUILD_DIR}/.profile.d"
+cat >"${BUILD_DIR}/.profile.d/myfluxrssaggregator.sh" <<'EOF'
+#!/usr/bin/env bash
+export PATH="$HOME/bin:$PATH"
+EOF
+chmod 0644 "${BUILD_DIR}/.profile.d/myfluxrssaggregator.sh"
+
+if [[ ! -f "${BUILD_DIR}/Procfile" ]]; then
+  cat >"${BUILD_DIR}/Procfile" <<'EOF'
+postdeploy: myfluxrssaggregator migrate
+web: myfluxrssaggregator serve
+worker: myfluxrssaggregator worker
+EOF
+fi

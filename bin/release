@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cat <<'EOF'
+---
+default_process_types:
+  web: myfluxrssaggregator serve
+  worker: myfluxrssaggregator worker
+EOF
